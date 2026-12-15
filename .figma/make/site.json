@@ -1,0 +1,10 @@
+{
+  "description": "A minimalist cognitive assessment tool for participants and researchers, with timed alphabet and math tests, trial tracking, and performance analytics.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
