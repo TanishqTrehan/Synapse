@@ -1,12 +1,12 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
-import {
-  imageQuestionBank,
-  type ImageOptionAsset,
-} from "./imageTest/questionBank";
+import type { User } from "@supabase/supabase-js";
+import { imageQuestionBank, type ImageOptionAsset } from "./imageTest/questionBank";
+import { supabase, supabaseConfigError } from "./lib/supabase";
 
 type TestType = "alphabet" | "numbers" | "image";
 type Level = 1 | 2 | 3;
 type Screen = "home" | "levels" | "intro" | "test" | "results" | "analytics";
+type AuthMode = "sign-in" | "sign-up" | "reset-password" | "update-password";
 type Status = "correct" | "incorrect" | "missed";
 type AssessmentPhase = "stimulus" | "response";
 
@@ -84,10 +84,24 @@ type Stats = {
   averageCorrectPieces: number | null;
   averageIncorrectPieces: number | null;
 };
+type AssessmentAttemptRow = {
+  id: string;
+  test_type: "alphabet" | "numbers";
+  level: Level;
+  trial_number: number;
+  completed_at: string;
+  responses: Response[];
+};
+type PendingAttempt = {
+  userId: string;
+  trial: Trial;
+};
 
 const TOTAL = 10;
 const TRIALS_KEY = "synapse-trials-v1";
 const SESSION_KEY = "synapse-session-v1";
+const PENDING_ATTEMPTS_KEY = "synapse-pending-attempts-v1";
+const LEGACY_OWNER_KEY = "synapse-legacy-owner-v1";
 const STIMULUS_SECONDS = 5;
 const RESPONSE_SECONDS = 7;
 const TEST_LABELS: Record<TestType, string> = {
@@ -167,9 +181,9 @@ function hasRequiredLetterEffectCounts(effects?: LetterEffect[]) {
 }
 
 function alphabetQuestion(level: Level): Question {
-  const prompt = Array.from({ length: 8 }, () =>
-    String.fromCharCode(65 + randomInt(0, 25)),
-  ).join("");
+  const prompt = Array.from({ length: 8 }, () => String.fromCharCode(65 + randomInt(0, 25))).join(
+    "",
+  );
   return {
     id: randomId(),
     prompt,
@@ -214,8 +228,7 @@ function evaluateArithmetic(expression: string): number | null {
     while (tokens[cursor] === "×" || tokens[cursor] === "÷") {
       const op = tokens[cursor++];
       const right = primary();
-      if (right === null || (op === "÷" && (right === 0 || value % right !== 0)))
-        return null;
+      if (right === null || (op === "÷" && (right === 0 || value % right !== 0))) return null;
       value = op === "×" ? value * right : value / right;
       if (!Number.isInteger(value)) return null;
     }
@@ -233,9 +246,7 @@ function evaluateArithmetic(expression: string): number | null {
     return value;
   };
   const result = addSubtract();
-  return cursor === tokens.length && result !== null && Number.isInteger(result)
-    ? result
-    : null;
+  return cursor === tokens.length && result !== null && Number.isInteger(result) ? result : null;
 }
 
 function levelTwoQuestion(): Question {
@@ -245,11 +256,7 @@ function levelTwoQuestion(): Question {
       ...Array.from({ length: twoDigitCount }, () => randomInt(10, 99)),
       ...Array.from({ length: 4 - twoDigitCount }, () => randomInt(1, 9)),
     ]);
-    const operators = shuffle([
-      "+",
-      "-",
-      Math.random() > 0.5 ? "+" : "-",
-    ] as ("+" | "-")[]);
+    const operators = shuffle(["+", "-", Math.random() > 0.5 ? "+" : "-"] as ("+" | "-")[]);
     let total = terms[0];
     let valid = true;
     for (let i = 1; i < terms.length; i++) {
@@ -298,9 +305,7 @@ function levelThreeQuestion(index: number): Question {
     }
     const answer = evaluateArithmetic(prompt);
     const numericLiterals = prompt.match(/\d+/g)?.map(Number) ?? [];
-    const twoDigitLiterals = numericLiterals.filter(
-      (value) => value >= 10 && value <= 99,
-    );
+    const twoDigitLiterals = numericLiterals.filter((value) => value >= 10 && value <= 99);
     if (
       numericLiterals.length === 4 &&
       twoDigitLiterals.length === 1 &&
@@ -356,9 +361,7 @@ function generateQuestions(test: TestType, level: Level): Question[] {
   const seen = new Set<string>();
   while (questions.length < TOTAL) {
     const question =
-      test === "alphabet"
-        ? alphabetQuestion(level)
-        : numberQuestion(level, questions.length);
+      test === "alphabet" ? alphabetQuestion(level) : numberQuestion(level, questions.length);
     if (!seen.has(question.prompt)) {
       seen.add(question.prompt);
       questions.push(question);
@@ -439,25 +442,18 @@ function calculateStats(responses: Response[]): Stats {
   const totalUnits = alignment.length;
   const pieceResponses = responses.filter(
     (response) =>
-      typeof response.correctPieces === "number" &&
-      typeof response.incorrectPieces === "number",
+      typeof response.correctPieces === "number" && typeof response.incorrectPieces === "number",
   );
   const averageCorrectPieces = pieceResponses.length
     ? Math.round(
-        (pieceResponses.reduce(
-          (sum, response) => sum + (response.correctPieces ?? 0),
-          0,
-        ) /
+        (pieceResponses.reduce((sum, response) => sum + (response.correctPieces ?? 0), 0) /
           pieceResponses.length) *
           100,
       ) / 100
     : null;
   const averageIncorrectPieces = pieceResponses.length
     ? Math.round(
-        (pieceResponses.reduce(
-          (sum, response) => sum + (response.incorrectPieces ?? 0),
-          0,
-        ) /
+        (pieceResponses.reduce((sum, response) => sum + (response.incorrectPieces ?? 0), 0) /
           pieceResponses.length) *
           100,
       ) / 100
@@ -468,9 +464,7 @@ function calculateStats(responses: Response[]): Stats {
     .sort((a, b) => a - b);
   const middle = Math.floor(times.length / 2);
   const medianMs = times.length
-    ? Math.round(
-        times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2,
-      )
+    ? Math.round(times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2)
     : null;
   return {
     correct,
@@ -501,6 +495,95 @@ function loadTrials(): Trial[] {
   }
 }
 
+function loadPendingAttempts(): PendingAttempt[] {
+  try {
+    const stored: PendingAttempt[] = JSON.parse(localStorage.getItem(PENDING_ATTEMPTS_KEY) || "[]");
+    return Array.isArray(stored) ? stored : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePendingAttempts(attempts: PendingAttempt[]) {
+  localStorage.setItem(PENDING_ATTEMPTS_KEY, JSON.stringify(attempts));
+}
+
+function toAttemptRow(trial: Trial, userId: string) {
+  if (trial.test === "image") {
+    throw new Error("Image attempts are not included in Supabase sync.");
+  }
+  return {
+    id: trial.id,
+    user_id: userId,
+    test_type: trial.test,
+    level: trial.level,
+    trial_number: trial.trial,
+    completed_at: trial.completedAt,
+    responses: trial.responses,
+  };
+}
+
+function fromAttemptRow(row: AssessmentAttemptRow): Trial {
+  const responses = row.responses.map(withAlignment);
+  return {
+    id: row.id,
+    test: row.test_type,
+    level: row.level,
+    trial: row.trial_number,
+    completedAt: row.completed_at,
+    questions: [],
+    responses,
+    stats: calculateStats(responses),
+  };
+}
+
+async function loadUserTrials(userId: string): Promise<Trial[]> {
+  if (!supabase) throw new Error(supabaseConfigError ?? "Supabase is unavailable.");
+
+  const localTrials = loadTrials();
+  const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+  const canImportLegacy = !legacyOwner || legacyOwner === userId;
+  if (!legacyOwner) localStorage.setItem(LEGACY_OWNER_KEY, userId);
+
+  const legacyTrials = canImportLegacy ? localTrials.filter((trial) => trial.test !== "image") : [];
+  const pending = loadPendingAttempts().filter((attempt) => attempt.userId === userId);
+  const attempts = [
+    ...new Map(
+      [...legacyTrials, ...pending.map((attempt) => attempt.trial)].map((trial) => [
+        trial.id,
+        trial,
+      ]),
+    ).values(),
+  ];
+
+  if (attempts.length) {
+    const { error } = await supabase.from("assessment_attempts").upsert(
+      attempts.map((trial) => toAttemptRow(trial, userId)),
+      { onConflict: "id", ignoreDuplicates: true },
+    );
+    if (error) throw error;
+
+    savePendingAttempts(loadPendingAttempts().filter((attempt) => attempt.userId !== userId));
+    if (canImportLegacy && legacyTrials.length) {
+      localStorage.setItem(
+        TRIALS_KEY,
+        JSON.stringify(localTrials.filter((trial) => trial.test === "image")),
+      );
+    }
+  }
+
+  const { data, error } = await supabase
+    .from("assessment_attempts")
+    .select("id, test_type, level, trial_number, completed_at, responses")
+    .eq("user_id", userId)
+    .order("completed_at", { ascending: true });
+  if (error) throw error;
+
+  const cloudTrials = ((data ?? []) as AssessmentAttemptRow[]).map(fromAttemptRow);
+  const imageTrials = loadTrials().filter((trial) => trial.test === "image");
+  return [...cloudTrials, ...imageTrials];
+}
+
 function loadSession(): Session | null {
   try {
     let stored = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
@@ -508,8 +591,7 @@ function loadSession(): Session | null {
     stored.responses = (stored.responses ?? []).map(withAlignment);
     if (isCalculationMode(stored.test, stored.level)) {
       stored.phase = "response";
-      stored.deadline =
-        stored.startedAt + responseSeconds(stored.test, stored.level) * 1000;
+      stored.deadline = stored.startedAt + responseSeconds(stored.test, stored.level) * 1000;
     }
     if (stored.test === "alphabet" && stored.level === 3) {
       stored.questions = stored.questions.map((question: Question) => ({
@@ -537,6 +619,159 @@ function loadSession(): Session | null {
 
 function formatMs(value: number | null) {
   return value === null ? "—" : `${value.toLocaleString()} ms`;
+}
+
+function AuthScreen({
+  mode,
+  onModeChange,
+  email,
+  onEmailChange,
+  password,
+  onPasswordChange,
+  onSubmit,
+  busy,
+  error,
+  message,
+  disabled,
+}: {
+  mode: AuthMode;
+  onModeChange: (mode: AuthMode) => void;
+  email: string;
+  onEmailChange: (value: string) => void;
+  password: string;
+  onPasswordChange: (value: string) => void;
+  onSubmit: (event: FormEvent) => void;
+  busy: boolean;
+  error: string | null;
+  message: string | null;
+  disabled: boolean;
+}) {
+  const isRecovery = mode === "reset-password";
+  const isUpdatingPassword = mode === "update-password";
+  const title =
+    mode === "sign-up"
+      ? "Create Account"
+      : isRecovery
+        ? "Reset Password"
+        : isUpdatingPassword
+          ? "Choose a New Password"
+          : "Log In";
+  return (
+    <main className="page auth-page">
+      <h1>{title}</h1>
+      <form className="auth-form" onSubmit={onSubmit}>
+        {!isUpdatingPassword && (
+          <>
+            <label htmlFor="account-email">EMAIL ADDRESS</label>
+            <input
+              id="account-email"
+              type="email"
+              autoComplete="email"
+              required
+              value={email}
+              onChange={(event) => onEmailChange(event.target.value)}
+              disabled={busy || disabled}
+            />
+          </>
+        )}
+        {!isRecovery && (
+          <>
+            <label htmlFor="account-password">
+              {isUpdatingPassword ? "NEW PASSWORD" : "PASSWORD"}
+            </label>
+            <input
+              id="account-password"
+              type="password"
+              autoComplete={
+                isUpdatingPassword
+                  ? "new-password"
+                  : mode === "sign-up"
+                    ? "new-password"
+                    : "current-password"
+              }
+              minLength={8}
+              required
+              value={password}
+              onChange={(event) => onPasswordChange(event.target.value)}
+              disabled={busy || disabled}
+            />
+          </>
+        )}
+        <button className="primary-button" type="submit" disabled={busy || disabled}>
+          {busy
+            ? "PLEASE WAIT..."
+            : mode === "sign-in"
+              ? "SIGN IN"
+              : mode === "sign-up"
+                ? "CREATE ACCOUNT"
+                : mode === "reset-password"
+                  ? "SEND RESET LINK"
+                  : "UPDATE PASSWORD"}
+        </button>
+      </form>
+      {mode === "sign-in" && (
+        <div className="auth-links">
+          <button type="button" className="text-link" onClick={() => onModeChange("sign-up")}>
+            CREATE ACCOUNT
+          </button>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => onModeChange("reset-password")}
+          >
+            FORGOT PASSWORD?
+          </button>
+        </div>
+      )}
+      {mode === "sign-up" && (
+        <button type="button" className="text-link auth-links" onClick={() => onModeChange("sign-in")}>
+          ALREADY HAVE AN ACCOUNT? SIGN IN
+        </button>
+      )}
+      {isRecovery && (
+        <button type="button" className="text-link auth-links" onClick={() => onModeChange("sign-in")}>
+          BACK TO SIGN IN
+        </button>
+      )}
+      {message && (
+        <p className="auth-message" role="status">
+          {message}
+        </p>
+      )}
+      {error && (
+        <p className="auth-error" role="alert">
+          {error}
+        </p>
+      )}
+    </main>
+  );
+}
+
+function AppMessage({
+  title,
+  message,
+  actionLabel,
+  onAction,
+}: {
+  title: string;
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <main className="page auth-page">
+      <p className="eyebrow">SYNAPSE / SUPABASE</p>
+      <h1>{title}</h1>
+      <p className="auth-description" role="alert">
+        {message}
+      </p>
+      {actionLabel && onAction && (
+        <button className="primary-button" type="button" onClick={onAction}>
+          {actionLabel}
+        </button>
+      )}
+    </main>
+  );
 }
 
 function Header({
@@ -567,17 +802,24 @@ function Header({
 function Home({
   onSelect,
   onAnalytics,
+  onSignOut,
 }: {
   onSelect: (test: TestType) => void;
   onAnalytics: () => void;
+  onSignOut: () => void;
 }) {
   return (
     <main className="home">
       <div className="home-top">
         <h1>SYNAPSE</h1>
-        <button className="text-link" onClick={onAnalytics}>
-          ANALYTICS
-        </button>
+        <div className="home-account">
+          <button className="text-link" onClick={onAnalytics}>
+            ANALYTICS
+          </button>
+          <button className="text-link" onClick={onSignOut}>
+            SIGN OUT
+          </button>
+        </div>
       </div>
       <div className="selection-grid">
         <button className="selection" onClick={() => onSelect("alphabet")}>
@@ -617,11 +859,7 @@ function LevelSelection({
         <div className="level-grid">
           {([1, 2, 3] as Level[]).map((level) => {
             return (
-              <button
-                key={level}
-                className="level-option"
-                onClick={() => onSelect(level)}
-              >
+              <button key={level} className="level-option" onClick={() => onSelect(level)}>
                 <strong style={{ margin: "auto" }}>LEVEL 0{level}</strong>
               </button>
             );
@@ -651,10 +889,10 @@ function Intro({
     test === "image"
       ? "Choose any 4 to complete the shape."
       : test === "alphabet"
-      ? level === 1
-        ? "Reproduce the eight characters in order."
-        : "Read left to right, going top to bottom."
-      : "Enter the final numerical answer.";
+        ? level === 1
+          ? "Reproduce the eight characters in order."
+          : "Read left to right, going top to bottom."
+        : "Enter the final numerical answer.";
   return (
     <>
       <Header onHome={onBack} />
@@ -664,10 +902,7 @@ function Intro({
           {test === "image" ? (
             <p>10 questions · {responseSeconds(test, level)} seconds each</p>
           ) : isCalculationMode(test, level) ? (
-            <p>
-              10 questions · {responseSeconds(test, level)} seconds to calculate each
-              answer
-            </p>
+            <p>10 questions · {responseSeconds(test, level)} seconds to calculate each answer</p>
           ) : (
             <p>
               10 questions · {stimulusSeconds(test, level)} seconds to memorise ·{" "}
@@ -823,11 +1058,7 @@ function ImageAssessment({
                 aria-pressed={selected}
                 aria-label={selected ? "Deselect image piece" : "Select image piece"}
               >
-                <ShapeSvg
-                  targetPath={image.targetPath}
-                  option={option}
-                  label="Image piece"
-                />
+                <ShapeSvg targetPath={image.targetPath} option={option} label="Image piece" />
               </button>
             );
           })}
@@ -971,22 +1202,13 @@ function Results({
           <Metric label="INCORRECT" value={stats.incorrect} />
           <Metric label="MISSED" value={stats.missed} />
           <Metric label="ACCURACY" value={`${stats.accuracy}%`} />
-          <Metric
-            label="ACCURATE UNITS"
-            value={`${stats.correctUnits} / ${stats.totalUnits}`}
-          />
+          <Metric label="ACCURATE UNITS" value={`${stats.correctUnits} / ${stats.totalUnits}`} />
           <Metric label="MEDIAN RESPONSE" value={formatMs(stats.medianMs)} />
           <Metric label="COMBINED ERROR" value={`${stats.combinedErrorRate}%`} />
           {trial.test === "image" && (
             <>
-              <Metric
-                label="AVG. CORRECT PIECES"
-                value={stats.averageCorrectPieces ?? "—"}
-              />
-              <Metric
-                label="AVG. INCORRECT PIECES"
-                value={stats.averageIncorrectPieces ?? "—"}
-              />
+              <Metric label="AVG. CORRECT PIECES" value={stats.averageCorrectPieces ?? "—"} />
+              <Metric label="AVG. INCORRECT PIECES" value={stats.averageIncorrectPieces ?? "—"} />
             </>
           )}
         </div>
@@ -1033,9 +1255,7 @@ function Graph({
   valueFormatter?: (value: number) => string;
   showValues?: boolean;
 }) {
-  const allValues = series.flatMap((s) =>
-    s.values.filter((v): v is number => v !== null),
-  );
+  const allValues = series.flatMap((s) => s.values.filter((v): v is number => v !== null));
   const ceiling = max ?? Math.max(1, ...allValues) * 1.15;
   const x = Array.from({ length: TOTAL }, (_, index) => 66 + index * 58);
   const y = (value: number) => 210 - (value / ceiling) * 160;
@@ -1073,9 +1293,7 @@ function Graph({
                 .join(" ");
               return (
                 <g key={item.name} style={{ color: item.color }}>
-                  {points.includes(" ") && (
-                    <polyline points={points} strokeDasharray={item.dash} />
-                  )}
+                  {points.includes(" ") && <polyline points={points} strokeDasharray={item.dash} />}
                   {item.values.map((value, index) => {
                     if (value === null) return null;
                     const cx = x[index];
@@ -1113,10 +1331,7 @@ function Graph({
           <div className="legend">
             {series.map((item) => (
               <span key={item.name}>
-                <i
-                  className={`legend-${item.marker}`}
-                  style={{ borderColor: item.color }}
-                />{" "}
+                <i className={`legend-${item.marker}`} style={{ borderColor: item.color }} />{" "}
                 {item.name}
               </span>
             ))}
@@ -1165,15 +1380,11 @@ function ResponseHistory({ trials }: { trials: Trial[] }) {
                         </div>
                         <div className="image-review-content">
                           <div className="image-review-target">
-                            <ShapeSvg
-                              targetPath={question.image.targetPath}
-                              label="Target shape"
-                            />
+                            <ShapeSvg targetPath={question.image.targetPath} label="Target shape" />
                           </div>
                           <div className="image-review-options">
                             {question.image.options.map((option) => {
-                              const correct =
-                                question.image!.correctAnswerIds.includes(option.id);
+                              const correct = question.image!.correctAnswerIds.includes(option.id);
                               const selected = response.selectedOptionIds?.includes(option.id);
                               return (
                                 <div
@@ -1275,17 +1486,13 @@ function Analytics({
   const selectedImageResponses = selected.flatMap((trial) =>
     trial.responses.filter(
       (response) =>
-        typeof response.correctPieces === "number" &&
-        typeof response.incorrectPieces === "number",
+        typeof response.correctPieces === "number" && typeof response.incorrectPieces === "number",
     ),
   );
   const imagePieceAverage = (key: "correctPieces" | "incorrectPieces") =>
     selectedImageResponses.length
       ? Math.round(
-          (selectedImageResponses.reduce(
-            (sum, response) => sum + (response[key] ?? 0),
-            0,
-          ) /
+          (selectedImageResponses.reduce((sum, response) => sum + (response[key] ?? 0), 0) /
             selectedImageResponses.length) *
             100,
         ) / 100
@@ -1293,8 +1500,7 @@ function Analytics({
   const colors = ["#000000", "#4f5fa8", "#a05252"];
   const markers: Series["marker"][] = ["circle", "square", "diamond"];
   const unitAccuracy = (response: Response) => {
-    const alignment =
-      response.alignment ?? alignAnswer(response.expected, response.submitted);
+    const alignment = response.alignment ?? alignAnswer(response.expected, response.submitted);
     return alignment.length
       ? (alignment.filter((unit) => unit.correct).length / alignment.length) * 100
       : 0;
@@ -1332,9 +1538,7 @@ function Analytics({
     if (baselineResponse.status !== "missed") {
       indices.push(response.status === "missed" ? 0 : 100);
     }
-    return indices.length
-      ? indices.reduce((sum, value) => sum + value, 0) / indices.length
-      : null;
+    return indices.length ? indices.reduce((sum, value) => sum + value, 0) / indices.length : null;
   });
   return (
     <>
@@ -1342,7 +1546,7 @@ function Analytics({
       <main className="analytics page">
         <div className="analytics-top">
           <div className="page-title">
-            <p>PERFORMANCE / LOCAL DATA</p>
+            <p>PERFORMANCE / YOUR DATA</p>
             <h1>ANALYTICS</h1>
           </div>
           <div className="filters">
@@ -1368,16 +1572,11 @@ function Analytics({
           </div>
         </div>
         {selected.length === 1 && (
-          <p className="comparison-note">
-            Complete another attempt to compare performance.
-          </p>
+          <p className="comparison-note">Complete another attempt to compare performance.</p>
         )}
         {test === "image" && selectedImageResponses.length > 0 && (
           <div className="image-analytics-metrics">
-            <Metric
-              label="AVG. CORRECT PIECES"
-              value={imagePieceAverage("correctPieces") ?? "—"}
-            />
+            <Metric label="AVG. CORRECT PIECES" value={imagePieceAverage("correctPieces") ?? "—"} />
             <Metric
               label="AVG. INCORRECT PIECES"
               value={imagePieceAverage("incorrectPieces") ?? "—"}
@@ -1440,6 +1639,17 @@ export default function App() {
   const [test, setTest] = useState<TestType>(restoredSession?.test ?? "alphabet");
   const [level, setLevel] = useState<Level>(restoredSession?.level ?? 1);
   const [trials, setTrials] = useState<Trial[]>(loadTrials);
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<AuthMode>("sign-in");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(supabaseConfigError);
+  const [authMessage, setAuthMessage] = useState<string | null>(null);
+  const [dataLoading, setDataLoading] = useState(false);
+  const [dataError, setDataError] = useState<string | null>(null);
+  const [dataReloadCounter, setDataReloadCounter] = useState(0);
   const [session, setSession] = useState<Session | null>(restoredSession);
   const [lastTrial, setLastTrial] = useState<Trial | null>(null);
   const [answer, setAnswer] = useState("");
@@ -1450,6 +1660,134 @@ export default function App() {
   const submitting = useRef(false);
 
   useEffect(() => {
+    if (!supabase) {
+      setAuthLoading(false);
+      return;
+    }
+
+    let active = true;
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (!active) return;
+      if (event === "PASSWORD_RECOVERY") setAuthMode("update-password");
+      setUser(nextSession?.user ?? null);
+    });
+
+    supabase.auth
+      .getSession()
+      .then(({ data, error }) => {
+        if (!active) return;
+        if (error) setAuthError(error.message);
+        setUser(data.session?.user ?? null);
+        setAuthLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setAuthError(
+          error instanceof Error ? error.message : "Could not read the sign-in session.",
+        );
+        setAuthLoading(false);
+      });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user || !supabase) {
+      setTrials(loadTrials().filter((trial) => trial.test === "image"));
+      setDataLoading(false);
+      setDataError(null);
+      return;
+    }
+
+    let active = true;
+    setDataLoading(true);
+    setDataError(null);
+    loadUserTrials(user.id)
+      .then((loadedTrials) => {
+        if (!active) return;
+        setTrials(loadedTrials);
+        setDataLoading(false);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setDataError(error instanceof Error ? error.message : "Could not load assessment data.");
+        setDataLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [user?.id, dataReloadCounter]);
+
+  const submitAuth = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!supabase) {
+      setAuthError(supabaseConfigError);
+      return;
+    }
+    setAuthBusy(true);
+    setAuthError(null);
+    setAuthMessage(null);
+    try {
+      const email = authEmail.trim().toLowerCase();
+      if (authMode === "sign-in") {
+        const { error } = await supabase.auth.signInWithPassword({
+          email,
+          password: authPassword,
+        });
+        if (error) throw error;
+      } else if (authMode === "sign-up") {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password: authPassword,
+          options: { emailRedirectTo: window.location.origin },
+        });
+        if (error) throw error;
+        if (!data.session) {
+          setAuthMessage("Check your email to confirm your new account.");
+        }
+      } else if (authMode === "reset-password") {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, {
+          redirectTo: window.location.origin,
+        });
+        if (error) throw error;
+        setAuthMessage("If an account exists for that email, a reset link is on its way.");
+      } else {
+        const { error } = await supabase.auth.updateUser({ password: authPassword });
+        if (error) throw error;
+        setAuthMode("sign-in");
+        setAuthPassword("");
+        setAuthMessage("Password updated. You are signed in.");
+      }
+    } catch (error) {
+      setAuthError(
+        error instanceof Error ? error.message : "The account request could not be completed.",
+      );
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const signOut = async () => {
+    if (!supabase) return;
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) throw error;
+      setAuthMode("sign-in");
+      setAuthPassword("");
+      setAuthError(null);
+      setAuthMessage(null);
+    } catch (error) {
+      setAuthError(`Sign out failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    }
+  };
+
+  useEffect(() => {
     if (!session || screen !== "test") return;
     const interval = window.setInterval(() => setNow(Date.now()), 100);
     return () => window.clearInterval(interval);
@@ -1457,11 +1795,7 @@ export default function App() {
 
   useEffect(() => {
     if (session?.test !== "alphabet" || session.level !== 3) return;
-    if (
-      session.questions.every((question) =>
-        hasRequiredLetterEffectCounts(question.effects),
-      )
-    )
+    if (session.questions.every((question) => hasRequiredLetterEffectCounts(question.effects)))
       return;
     const updated = {
       ...session,
@@ -1476,7 +1810,7 @@ export default function App() {
     setSession(updated);
   }, [session]);
 
-  const finishResponse = (missed = false) => {
+  const finishResponse = async (missed = false) => {
     if (!session || submitting.current) return;
     submitting.current = true;
     const question = session.questions[session.current];
@@ -1511,19 +1845,13 @@ export default function App() {
       };
     } else {
       const submitted =
-        session.test === "alphabet"
-          ? answer.toUpperCase().replace(/\s/g, "")
-          : answer.trim();
+        session.test === "alphabet" ? answer.toUpperCase().replace(/\s/g, "") : answer.trim();
       response = withAlignment({
         questionId: question.id,
         prompt: question.prompt,
         expected: question.answer,
         submitted: missed ? null : submitted,
-        status: missed
-          ? "missed"
-          : submitted === question.answer
-            ? "correct"
-            : "incorrect",
+        status: missed ? "missed" : submitted === question.answer ? "correct" : "incorrect",
         responseTimeMs: missed ? null : Math.max(0, Date.now() - session.startedAt),
       });
     }
@@ -1541,10 +1869,46 @@ export default function App() {
         responses,
         stats: calculateStats(responses),
       };
-      const updated = [...trials, completed];
-      localStorage.setItem(TRIALS_KEY, JSON.stringify(updated));
       localStorage.removeItem(SESSION_KEY);
-      setTrials(updated);
+      if (completed.test === "image") {
+        const updated = [...trials, completed];
+        setTrials(updated);
+        localStorage.setItem(
+          TRIALS_KEY,
+          JSON.stringify(updated.filter((trial) => trial.test === "image")),
+        );
+      } else if (supabase && user) {
+        try {
+          const { error } = await supabase
+            .from("assessment_attempts")
+            .upsert(toAttemptRow(completed, user.id), {
+              onConflict: "id",
+              ignoreDuplicates: true,
+            });
+          if (error) throw error;
+          setTrials((current) => [
+            ...current.filter((trial) => trial.id !== completed.id),
+            completed,
+          ]);
+        } catch (error) {
+          const pending = loadPendingAttempts().filter(
+            (attempt) => !(attempt.userId === user.id && attempt.trial.id === completed.id),
+          );
+          savePendingAttempts([...pending, { userId: user.id, trial: completed }]);
+          setTrials((current) => [
+            ...current.filter((trial) => trial.id !== completed.id),
+            completed,
+          ]);
+          window.alert(
+            `This attempt is saved on this device and will be retried after reconnecting. Supabase error: ${
+              error instanceof Error ? error.message : "unknown error"
+            }`,
+          );
+        }
+      } else {
+        setDataError("Your sign-in expired. Sign in again before saving this attempt.");
+        window.alert("Your sign-in expired. This attempt could not be uploaded.");
+      }
       setLastTrial(completed);
       setSession(null);
       setScreen(session.test === "image" ? "results" : "analytics");
@@ -1611,9 +1975,7 @@ export default function App() {
     const startedAt = Date.now();
     const phase = initialPhase(test, level);
     const duration =
-      phase === "stimulus"
-        ? stimulusSeconds(test, level)
-        : responseSeconds(test, level);
+      phase === "stimulus" ? stimulusSeconds(test, level) : responseSeconds(test, level);
     const next: Session = {
       id: randomId(),
       test,
@@ -1639,15 +2001,37 @@ export default function App() {
     setTest(selected);
     setScreen("levels");
   };
-  const reset = () => {
-    if (!window.confirm("Delete all locally saved assessment data?")) return;
-    localStorage.removeItem(TRIALS_KEY);
-    localStorage.removeItem(SESSION_KEY);
-    setTrials([]);
-    setLastTrial(null);
-    setSession(null);
-    setSelectedImageOptions([]);
-    setScreen("home");
+  const reset = async () => {
+    if (!window.confirm("Delete your saved analytics and local image history?")) return;
+    if (!supabase || !user) {
+      window.alert("You must be signed in to delete your saved analytics.");
+      return;
+    }
+    try {
+      const { error } = await supabase.from("assessment_attempts").delete().eq("user_id", user.id);
+      if (error) throw error;
+
+      const legacyOwner = localStorage.getItem(LEGACY_OWNER_KEY);
+      const otherUsersLocalTrials =
+        legacyOwner && legacyOwner !== user.id
+          ? loadTrials().filter((trial) => trial.test !== "image")
+          : [];
+      localStorage.setItem(TRIALS_KEY, JSON.stringify(otherUsersLocalTrials));
+      localStorage.removeItem(SESSION_KEY);
+      savePendingAttempts(loadPendingAttempts().filter((attempt) => attempt.userId !== user.id));
+      if (legacyOwner === user.id) localStorage.removeItem(LEGACY_OWNER_KEY);
+      setTrials([]);
+      setLastTrial(null);
+      setSession(null);
+      setSelectedImageOptions([]);
+      setScreen("home");
+    } catch (error) {
+      window.alert(
+        `Could not delete your saved analytics: ${
+          error instanceof Error ? error.message : "unknown error"
+        }`,
+      );
+    }
   };
   const exitTest = () => {
     if (!window.confirm("Exit this test? The current attempt will not be saved.")) return;
@@ -1720,11 +2104,7 @@ export default function App() {
       ),
     ];
     const csv = rows
-      .map((row) =>
-        row
-          .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
-          .join(","),
-      )
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(","))
       .join("\n");
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
@@ -1734,8 +2114,67 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  if (authLoading)
+    return (
+      <AppMessage title="Restoring your account..." message="Checking your Supabase session." />
+    );
+  if (authMode === "update-password" && user)
+    return (
+      <AuthScreen
+        mode={authMode}
+        onModeChange={setAuthMode}
+        email={authEmail}
+        onEmailChange={setAuthEmail}
+        password={authPassword}
+        onPasswordChange={setAuthPassword}
+        onSubmit={submitAuth}
+        busy={authBusy}
+        error={authError}
+        message={authMessage}
+        disabled={!supabase}
+      />
+    );
+  if (!supabase || !user)
+    return (
+      <AuthScreen
+        mode={authMode}
+        onModeChange={setAuthMode}
+        email={authEmail}
+        onEmailChange={setAuthEmail}
+        password={authPassword}
+        onPasswordChange={setAuthPassword}
+        onSubmit={submitAuth}
+        busy={authBusy}
+        error={authError}
+        message={authMessage}
+        disabled={!supabase}
+      />
+    );
+  if (dataLoading)
+    return (
+      <AppMessage
+        title="Loading your analytics..."
+        message="Syncing completed Alphabet and Numbers attempts."
+      />
+    );
+  if (dataError)
+    return (
+      <AppMessage
+        title="Could not load your analytics."
+        message={`${dataError} Check that the SQL setup has been run in Supabase, then retry.`}
+        actionLabel="RETRY"
+        onAction={() => setDataReloadCounter((count) => count + 1)}
+      />
+    );
+
   if (screen === "home")
-    return <Home onSelect={selectTest} onAnalytics={() => setScreen("analytics")} />;
+    return (
+      <Home
+        onSelect={selectTest}
+        onAnalytics={() => setScreen("analytics")}
+        onSignOut={signOut}
+      />
+    );
   if (screen === "levels")
     return (
       <LevelSelection
